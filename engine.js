@@ -134,8 +134,8 @@
     // terror zone act bosses: the unique bonus on top of the zone level (Basin wiki / Zax: min(max(own level, clvl + 5), 99) in Hell; Andariel 93 at clvl 88), and
     // Radament, Griswold and Nihlathak (bosses that are also super uniques) a further +3 after that cap, so they reach 102 (Basin wiki "Terror Zone")
     tzBossExtra: { radament: 3, griswold: 3, nihlathakboss: 3 },
-    // --- ladder: current ladder season used for first/lastLadderSeason gating (Season 15 began 2026-08-21 with patch 3.3; bump each season) ---
-    currentSeason: 15,
+    // --- ladder: current ladder season used for first/lastLadderSeason gating (Season 16 began 2026-11-13, patch 3.4; bump each season) ---
+    currentSeason: 16,
     // --- terror zones ---
     // --- game mode: informational. Each data file is one mode ('rotw' = Reign of the Warlock = data.json, 'lod' = Lord of Destruction
     // = data-lod.json, see build.py); Engine.create sets this to the mode of the data it was given (meta.mode). Heralds exist when the

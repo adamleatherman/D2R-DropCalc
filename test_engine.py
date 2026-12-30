@@ -8,7 +8,9 @@
 
 Usage:  python test_engine.py [path-to-excel-folder]
 """
+import base64
 import collections
+import concurrent.futures
 import itertools
 import json
 import math
@@ -16,9 +18,13 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "excel")
@@ -791,30 +797,119 @@ def find_browser():
     return None
 
 
+class DevTools:
+    """One page over the browser's DevTools websocket (standard library only). `--dump-dom` is not usable any more: from version 159 the Windows
+    launcher of Chrome and Edge hands over to a detached process and exits at once, so nothing reaches its stdout."""
+
+    def __init__(self, ws_url):
+        host, path = re.match(r"ws://([^/]+)(/.*)", ws_url).groups()
+        name, port = host.rsplit(":", 1)
+        self.s = socket.create_connection((name, int(port)), timeout=60)
+        self.f = self.s.makefile("rb")
+        self.id = 0
+        self.s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, base64.b64encode(os.urandom(16)).decode())).encode())
+        if b" 101 " not in self.f.readline():
+            raise SystemExit("the browser refused the DevTools connection")
+        while self.f.readline().strip():
+            pass
+
+    def _send(self, op, data):
+        mask, k = os.urandom(4), len(data)
+        head = bytes([0x80 | op]) + (bytes([0x80 | k]) if k < 126 else b"\xfe" + struct.pack(">H", k) if k < 65536 else b"\xff" + struct.pack(">Q", k))
+        self.s.sendall(head + mask + bytes(c ^ mask[i & 3] for i, c in enumerate(data)))
+
+    def _message(self):
+        buf = b""
+        while True:
+            b0, b1 = self.f.read(2)
+            k = b1 & 127
+            if k == 126:
+                k = struct.unpack(">H", self.f.read(2))[0]
+            elif k == 127:
+                k = struct.unpack(">Q", self.f.read(8))[0]
+            data = self.f.read(k)
+            if b0 & 15 == 9:      # ping
+                self._send(10, data)
+            elif b0 & 15 == 8:
+                raise SystemExit("the browser closed the DevTools connection")
+            elif b0 & 15 in (0, 1, 2):
+                buf += data
+                if b0 & 0x80:
+                    return json.loads(buf)
+
+    def call(self, method, **params):
+        self.id += 1
+        self._send(1, json.dumps({"id": self.id, "method": method, "params": params}).encode())
+        while True:
+            m = self._message()
+            if m.get("id") == self.id:
+                if "error" in m:
+                    raise SystemExit("DevTools %s: %s" % (method, m["error"]))
+                return m["result"]
+
+    def value(self, expr):
+        return self.call("Runtime.evaluate", expression=expr, returnByValue=True)["result"].get("value")
+
+    def wait(self, expr, seconds, what):
+        """Poll until expr gives a non-empty value that is the same twice in a row (the page has settled)."""
+        end, last = time.time() + seconds, None
+        while time.time() < end:
+            v = self.value(expr)
+            if v and v == last:
+                return v
+            last = v
+            time.sleep(0.5)
+        raise SystemExit("no output from " + what)
+
+
 def run_engine():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    b = find_browser()
+    if not b:
+        raise SystemExit("no Edge/Chrome found for the headless run")
     srv = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"], cwd=HERE,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    prof = tempfile.mkdtemp(prefix="d2r-dropcalc-test-")
+    ctl = None
     try:
-        time.sleep(1.5)
-        b = find_browser()
-        if not b:
-            raise SystemExit("no Edge/Chrome found for the headless run")
-        out = subprocess.run([b, "--headless=new", "--disable-gpu", "--virtual-time-budget=60000", "--dump-dom",
-                              "http://127.0.0.1:%d/test.html" % port], capture_output=True, text=True, encoding="utf-8", timeout=180).stdout
-        m = re.search(r'<pre id="out">(.*?)</pre>', out, re.S)
-        if not m:
-            raise SystemExit("no output from test page")
-        import html
-        js = json.loads(html.unescape(m.group(1)))
-        # the old Tab 2 deep link (?q2=&ql=&c=) must still resolve in the real page (builder, main thread: ?noworker)
-        dl = subprocess.run([b, "--headless=new", "--disable-gpu", "--virtual-time-budget=60000", "--dump-dom",
-                             "http://127.0.0.1:%d/index.html?noworker&mode=rotw&q2=Monarch&ql=magic&c=Socketed%%20(%%23):4" % port], capture_output=True, text=True, encoding="utf-8", timeout=180).stdout
-        t = re.search(r'<div class="box" id="res2">(.*?)</div>\s*<div class="note" id="finfo2">(.*?)</div>', dl, re.S)
-        js["deeplink"] = html.unescape(re.sub(r"<[^>]+>", " ", t.group(1) + " | " + t.group(2))) if t else ""
+        subprocess.Popen([b, "--headless=new", "--disable-gpu", "--no-first-run", "--user-data-dir=" + prof, "--remote-debugging-port=0", "about:blank"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # the browser picks its own port and writes "<port>\n<websocket path>" into the profile folder
+        pf, end, lines = os.path.join(prof, "DevToolsActivePort"), time.time() + 30, []
+        while len(lines) < 2:
+            if time.time() > end:
+                raise SystemExit("the headless browser did not start (%s)" % b)
+            time.sleep(0.2)
+            if os.path.exists(pf):
+                with open(pf) as f:
+                    lines = f.read().split()
+        ctl = DevTools("ws://127.0.0.1:%s%s" % tuple(lines))
+
+        def page(path, expr, seconds):
+            url = "http://127.0.0.1:%d/%s" % (port, path)
+            rq = urllib.request.Request("http://127.0.0.1:%s/json/new?%s" % (lines[0], urllib.parse.quote(url, safe="")), method="PUT")
+            with urllib.request.urlopen(rq, timeout=30) as r:
+                return DevTools(json.load(r)["webSocketDebuggerUrl"]).wait(expr, seconds, path.split("?")[0])
+
+        with concurrent.futures.ThreadPoolExecutor(2) as ex:
+            tests = ex.submit(page, "test.html", "document.title === 'done' ? document.getElementById('out').textContent : ''", 180)
+            # the old Tab 2 deep link (?q2=&ql=&c=) must still resolve in the real page (builder, main thread: ?noworker)
+            link = ex.submit(page, "index.html?noworker&mode=rotw&q2=Monarch&ql=magic&c=Socketed%20(%23):4",
+                             "(() => { const a = document.getElementById('res2'), b = document.getElementById('finfo2');"
+                             " return a && b && a.textContent.trim() && b.textContent.trim() ? a.textContent + ' | ' + b.textContent : ''; })()", 90)
+            js = json.loads(tests.result())
+            js["deeplink"] = link.result()
         return js
     finally:
         srv.terminate()
+        if ctl:
+            ctl.call("Browser.close")
+        for _ in range(20):      # the profile files stay locked until the browser is gone
+            shutil.rmtree(prof, ignore_errors=True)
+            if not os.path.exists(prof):
+                break
+            time.sleep(0.25)
 
 
 class RunRef:
@@ -1421,8 +1516,10 @@ def main():
                             ("TZ Hell Nihlathak at clvl 99: 99 + 3 (Basin)", TB["nih99"], 102), ("Hell Nihlathak outside a terror zone", TB["nih0"], 92), ("TZ Hell Radament at clvl 95: 99 + 3", TB["rad95"], 102), ("TZ Hell Summoner at clvl 99 (no extra)", TB["sum99"], 99)]:
         check(name, got, want)
     LD = js["ladder"]
-    for name, cond in [("RotW Bane Ash drops on ladder (season %d)" % LD["season"], LD["baneL"] > 0), ("RotW Bane Ash cannot drop on non-ladder in season 15", LD["baneNL"] == 0),
-                       ("RotW Angelic Halo drops on ladder", LD["haloL"] > 0), ("RotW Angelic Halo cannot drop on non-ladder in season 15", LD["haloNL"] == 0),
+    for name, cond in [("RotW Bane Ash drops on ladder (season %d)" % LD["season"], LD["baneL"] > 0), ("RotW Bane Ash (season 15, ended) drops on non-ladder with the same chance", LD["baneNL"] == LD["baneL"]),
+                       ("RotW Angelic Halo drops on ladder", LD["haloL"] > 0), ("RotW Angelic Halo (season 15, ended) drops on non-ladder with the same chance", LD["haloNL"] == LD["haloL"]),
+                       ("RotW Earthshaker (season 16) is ladder-only", LD["shakerL"] > 0 and LD["shakerNL"] == 0), ("RotW Isenhart's Horns (season 16) is ladder-only", LD["hornsL"] > 0 and LD["hornsNL"] == 0),
+                       ("LoD Earthshaker and Isenhart's Horns drop on non-ladder (no season gating)", LD["shakerLodNL"] > 0 and LD["hornsLodNL"] > 0),
                        ("LoD Bane Ash drops on non-ladder (no season gating)", LD["baneLodNL"] > 0), ("Sunders (season 2) open to non-ladder: 6 at mlvl 99 Hell", LD["sunderNL"] == 6 and LD["sunderL"] == 6)]:
         ROWS.append(("PASS" if cond else "FAIL", name, "", "", ""))
         if not cond: FAIL.append(name)
